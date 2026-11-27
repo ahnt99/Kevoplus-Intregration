@@ -40,6 +40,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = KevoCoordinator(hass, client, entry, locks)
     try:
         await coordinator.get_devices()
+    except ConfigEntryAuthFailed:
+        # Auth failure already queued the re-auth flow — let HA mark the
+        # entry accordingly instead of retrying forever as "not ready".
+        raise
     except Exception as ex:
         raise ConfigEntryNotReady("Failed to get Kevo devices") from ex
 
@@ -88,6 +92,22 @@ class KevoCoordinator(DataUpdateCoordinator):
         self._devices = None
         self._device_lock = asyncio.Lock()
         self._selected_locks = locks
+        # Let the API layer trigger a silent re-login (and re-auth fallback)
+        # when the websocket discovers the refresh token has expired.
+        self.api.on_token_expired = self._async_on_token_expired
+
+    async def _async_on_token_expired(self) -> bool:
+        """Handle a dead refresh token from the websocket reconnect path.
+
+        Attempts a silent re-login; on failure starts the HA re-auth flow and
+        returns False so the websocket stops reconnecting (the pending
+        re-auth notifies the user exactly once; the entry reload after
+        successful re-auth starts a fresh websocket).
+        """
+        if await self.relogin():
+            return True
+        await self.entry.async_start_reauth(self.hass)
+        return False
 
     async def relogin(self) -> bool:
         """Re-login using stored credentials without user interaction.
@@ -138,9 +158,17 @@ class KevoCoordinator(DataUpdateCoordinator):
                         ]
                     else:
                         await self.entry.async_start_reauth(self.hass)
+                        raise ConfigEntryAuthFailed(
+                            "Kevo session expired and automatic re-login failed"
+                        ) from None
                 except KevoAuthError:
                     # Credentials are genuinely wrong — prompt the user.
                     await self.entry.async_start_reauth(self.hass)
+                    raise ConfigEntryAuthFailed("Kevo authentication failed") from None
+            # Still None after a handled failure path — never hand None to
+            # the platforms; fail cleanly so HA shows the re-auth prompt.
+            if self._devices is None:
+                raise ConfigEntryAuthFailed("Kevo devices unavailable")
             return self._devices
 
     async def _async_update_data(self):

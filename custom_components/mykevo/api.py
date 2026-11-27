@@ -12,6 +12,7 @@ import re
 import secrets
 import ssl
 import time
+from collections.abc import Awaitable
 from typing import Callable
 import uuid
 
@@ -81,7 +82,16 @@ class KevoApi:
         self._websocket_task: asyncio.Task = None
         self._websocket = None
         self._disconnecting = False
+        self._reconnect_attempts = 0
         self._callbacks: list[Callable] = []
+        # Optional async hook called when the refresh token is dead and a
+        # silent account re-login should be attempted before giving up.
+        # Set by the coordinator (see __init__.py). Coroutine returning True
+        # on a successful re-login, False if re-authentication is required.
+        self.on_token_expired: Callable[[], Awaitable[bool]] | None = None
+        # True once re-authentication has been requested; stops websocket
+        # reconnect attempts until the next explicit websocket_connect().
+        self._ws_reauth_pending = False
 
         # ssl.create_default_context() and httpx.AsyncClient() both trigger
         # blocking I/O (loading CA certificates) and must not run on the event
@@ -321,7 +331,9 @@ class KevoApi:
             res.raise_for_status()
 
         # Step 2: load the login page.
-        client.cookies = res.cookies
+        # Merge — not replace — cookies so session/affinity cookies issued
+        # earlier in the flow survive the redirect chain.
+        client.cookies.update(res.cookies)
         res = await client.get(res.headers["Location"], follow_redirects=False)
         res.raise_for_status()
 
@@ -338,7 +350,7 @@ class KevoApi:
             raise KevoAuthError()
 
         # Step 3: submit credentials.
-        client.cookies = res.cookies
+        client.cookies.update(res.cookies)
         res = await client.post(
             UNIKEY_LOGIN_URL_BASE + "/account/login",
             data={
@@ -361,7 +373,7 @@ class KevoApi:
         # The auth code lives in the fragment of the final mykevo.com URL.
         # mykevo.com is a React SPA — never fetch it. Instead, parse the code
         # directly from the Location header once mykevo.com is the target host.
-        client.cookies = res.cookies
+        client.cookies.update(res.cookies)
         current_url = redirect_location
         if not current_url.startswith("http"):
             current_url = UNIKEY_LOGIN_URL_BASE + current_url
@@ -384,7 +396,7 @@ class KevoApi:
             if res.status_code != 302:
                 raise KevoAuthError()
 
-            client.cookies = res.cookies
+            client.cookies.update(res.cookies)
             current_url = res.headers.get("location", "")
             if not current_url.startswith("http"):
                 current_url = UNIKEY_LOGIN_URL_BASE + current_url
@@ -546,12 +558,39 @@ class KevoApi:
         If refresh_token is True the access token is refreshed before the next
         attempt — used when the server rejects the connection with HTTP 401.
         """
+        if self._ws_reauth_pending:
+            _LOGGER.info(
+                "Re-authentication pending — stopping websocket reconnects"
+            )
+            return
         if refresh_token:
             try:
                 await self.async_refresh_token()
                 # A successful token refresh resets the backoff so we reconnect
                 # quickly rather than waiting out the full backoff delay.
                 self._reconnect_attempts = 0
+            except KevoTokenExpiredError:
+                # Refresh token is dead — ask the coordinator to re-login the
+                # account (and start the HA re-auth flow if that fails) so the
+                # websocket recovers instead of retrying forever in the dark.
+                handled = False
+                if self.on_token_expired is not None:
+                    try:
+                        handled = await self.on_token_expired()
+                    except Exception as ex:  # noqa: BLE001
+                        _LOGGER.error("Token-expiry handler failed: %s", ex)
+                if handled:
+                    _LOGGER.info("Re-login succeeded — reconnecting websocket")
+                    self._reconnect_attempts = 0
+                else:
+                    # Re-login failed: re-auth has been requested (or will be,
+                    # if the handler raised) — stop retrying until a fresh
+                    # websocket_connect() after a successful re-auth/reload.
+                    self._ws_reauth_pending = True
+                    _LOGGER.error(
+                        "Refresh token expired and re-login failed — "
+                        "re-authentication required; pausing retries"
+                    )
             except Exception as ex:
                 _LOGGER.error("WebSocket token refresh failed: %s", ex)
                 # Refresh failed — keep the backoff delay so we don't spam.
@@ -643,6 +682,7 @@ class KevoApi:
         """Start the websocket listener as a background task."""
         self._reconnect_attempts = 0
         self._disconnecting = False
+        self._ws_reauth_pending = False
         if self._websocket_task is not None:
             self._websocket_task.cancel()
         self._websocket_task = asyncio.create_task(self.__websocket_connect())
