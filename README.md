@@ -20,22 +20,27 @@ A Home Assistant custom integration for **Kwikset Kevo** smart locks, providing 
 - A [mykevo.com](https://mykevo.com) account
 - You must have **opted into the new Kevo experience** on mykevo.com
 - The account used must hold an **Admin eKey** for each lock you want to control
-- Home Assistant with [HACS](https://hacs.xyz) installed
+- Home Assistant with the [Marketplace](https://www.home-assistant.io/integrations/marketplace/) (built into Home Assistant 2026.11+; formerly [HACS](https://hacs.xyz) on older versions)
 
 ---
 
 ## Installation
 
-### Via HACS (Recommended)
+### Via the Marketplace (Recommended)
 
-1. Open HACS in your Home Assistant sidebar
-2. Click the **⋮** menu (top right) and select **Custom repositories**
-3. Add the repository URL and set the category to **Integration**:
+Starting with Home Assistant 2026.11, HACS is built into Home Assistant as the **Marketplace** (found under **Settings → Marketplace**). This repository is not in the default catalog yet, so add it as a custom repository (a GitHub connection is required for this step):
+
+1. Go to **Settings → Marketplace**
+2. In the upper-right corner, select **Add from link**
+3. Under **GitHub link**, enter:
    ```
    https://github.com/ahnt99/Kevoplus-Intregration
    ```
-4. Find **MyKevo** in the HACS integration list and click **Download**
-5. Restart Home Assistant
+4. Select **Add** (choose type **Integration** if prompted)
+5. Open **MyKevo** in the list and click **Install**
+6. The setup flow opens automatically; if you close it, add it under **Settings → Devices & Services**
+
+> **On Home Assistant 2026.10 or older:** use HACS as before — **Integrations → ⋮ → Custom repositories**, add the URL above with category **Integration**, then **Download** and restart.
 
 ### Manual Installation
 
